@@ -2507,7 +2507,7 @@ LRESULT WINPROC_CallProc32ATo16( winproc_callback16_t callback, HWND hwnd, UINT 
     case WM_CTLCOLORSTATIC:
         // Before Windows 11 24H2 CTLCOLOR messages were not sent to comboboxes in win31 windows
         if ((get_windows_build() >= 26100) && (window_type_table[HWND_16(lParam)] == WINDOW_TYPE_COMBOBOX))
-            ret = DefWindowProc(hwnd, msg, wParam, lParam);
+            ret = DefWindowProcA(hwnd, msg, wParam, lParam);
         else
         {
             ret = callback( HWND_16(hwnd), WM_CTLCOLOR, HDC_16((HDC)wParam),
