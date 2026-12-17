@@ -1238,4 +1238,18 @@ void free_module_hooks(HINSTANCE16 hinst)
         }
         q = (QUEUE16*)MapSL(MAKESEGPTR(q->next, 0));
     }
+    for (int i = 0; i < NB_HOOKS16; i++)
+    {
+        struct list *list = &global_hook_entry[i];
+        struct hook_entry *hook_entry, *next;
+        if (list->next == NULL)
+            continue;
+        LIST_FOR_EACH_ENTRY_SAFE(hook_entry, next, list, struct hook_entry, entry)
+        {
+            if (hook_entry->hinst16 == hinst)
+            {
+                UnhookWindowsHookEx16(entry_to_hhook(hook_entry));
+            }
+        }
+    }
 }
