@@ -1367,11 +1367,54 @@ HANDLE WINAPI LoadModule_wine_implementation(LPCSTR name, LPVOID paramBlock, HAN
         }
         /**/
     }
+    else
+    {
+        ret = error;
+    }
 
     HeapFree(GetProcessHeap(), 0, cmdline);
     return ret;
 }
 LPCSTR RedirectSystemDir(LPCSTR path, LPSTR to, size_t max_len);
+
+static HINSTANCE16 MODULE_LaunchNativeExecutable(
+    LPCSTR name,
+    LOADPARAMS16 *params
+)
+{
+    LOADPARMS32 nativeParams;
+    HANDLE hProcess = NULL;
+    DWORD ret;
+
+    nativeParams.lpEnvAddress = params->hEnvironment ? GlobalLock16(params->hEnvironment) : NULL;
+    nativeParams.lpCmdLine = MapSL(params->cmdLine);
+    nativeParams.lpCmdShow = MapSL(params->showCmd);
+    nativeParams.dwReserved = 0;
+
+    TRACE("Launching native Windows executable: %s\n", name);
+
+    ret = (DWORD)LoadModule_wine_implementation(name, &nativeParams, &hProcess); /* win32 returns 33 */
+
+    if (params->hEnvironment)
+        WIN32_GlobalUnlock16(params->hEnvironment);
+
+    TRACE("Native launch result: %u, process: %p\n", ret, hProcess);
+
+    if (ret >= 32 && hProcess)
+    {
+        char nativeCmdLine[sizeof("WINOLDAP.MOD -WoAWoW32XXXXXXXX")];
+
+        sprintf(nativeCmdLine, "WINOLDAP.MOD -WoAWoW32%x", (SIZE_T)hProcess);
+        ret = WinExec16(nativeCmdLine, 1); /* wow32 returns winoldap.mod hinstance */
+
+        if (ret < 32)
+        {
+            WARN("Failed to start WINOLDAP.MOD: %u\n", ret);
+            CloseHandle(hProcess);
+        }
+    }
+    return ret;
+}
 /**********************************************************************
  *          LoadModule      (KERNEL.45)
  */
@@ -1413,24 +1456,11 @@ HINSTANCE16 WINAPI LoadModule16( LPCSTR name, LPVOID paramBlock )
         {
             if (hModule == 21/* win32 */)
             {
-                LOADPARMS32 paramBlock32;
                 if (lib_only)
                 {
                     return (HINSTANCE16)21;
                 }
-                paramBlock32.lpEnvAddress = GlobalLock16(params->hEnvironment);
-                DWORD showCmd32[2];
-                paramBlock32.lpCmdLine = MapSL(params->cmdLine);
-                paramBlock32.lpCmdShow = MapSL(params->showCmd);
-                paramBlock32.dwReserved = 0;
-                HANDLE hProcess = 0;
-                DWORD result = LoadModule_wine_implementation(name, &paramBlock32, &hProcess);/* win32 returns 33 */
-                WIN32_GlobalUnlock16(params->hEnvironment);
-                if (result < 32)
-                    return result;
-                char cmdlineBuf[_countof("WINOLDAP.MOD -WoAWoW32XXXXXXXX")];
-                sprintf(cmdlineBuf, "WINOLDAP.MOD -WoAWoW32%x", (SIZE_T)hProcess);
-                return WinExec16(cmdlineBuf, 1);/* wow32 returns winoldap.mod hinstance */
+                return MODULE_LaunchNativeExecutable(name, params);
             }
             return hModule;
         }
@@ -2014,8 +2044,22 @@ HINSTANCE16 WINAPI WinExec16(LPCSTR lpCmdLine, UINT16 nCmdShow)
         lstrcpynA( buffer, name, sizeof(buffer) );
         if (strlen( buffer ) < sizeof(buffer) - 4 && !strchr( buffer, '.' )) strcat( buffer, ".exe" );
         ret = LoadModule16( buffer, &params );
-        if ((ret == ERROR_FILE_NOT_FOUND) && SearchPathA( NULL, name, ".exe", sizeof(buffer), buffer, NULL ))
-            ret = 21;  // check the real path for a host 32bit or 64bit exe
+        if ((ret == ERROR_FILE_NOT_FOUND) &&
+            SearchPathA(NULL, name, ".exe", sizeof(buffer), buffer, NULL))
+        {
+            DWORD binaryType;
+
+            if (GetBinaryTypeA(buffer, &binaryType) &&
+                (binaryType == SCS_32BIT_BINARY ||
+                binaryType == SCS_64BIT_BINARY))
+            {
+                ret = MODULE_LaunchNativeExecutable(buffer, &params);
+            }
+            else
+            {
+                ret = 21;
+            }
+        }
     }
     else ret = ERROR_FILE_NOT_FOUND;
 
