@@ -2505,9 +2505,15 @@ LRESULT WINPROC_CallProc32ATo16( winproc_callback16_t callback, HWND hwnd, UINT 
     case WM_CTLCOLORDLG:
     case WM_CTLCOLORSCROLLBAR:
     case WM_CTLCOLORSTATIC:
-        ret = callback( HWND_16(hwnd), WM_CTLCOLOR, HDC_16((HDC)wParam),
-                        MAKELPARAM( HWND_16((HWND)lParam), msg - WM_CTLCOLORMSGBOX ), result, arg );
-        *result = HBRUSH_32((HBRUSH16)*result);
+        // Before Windows 11 24H2 CTLCOLOR messages were not sent to comboboxes in win31 windows
+        if ((get_windows_build() >= 26100) && (window_type_table[HWND_16(lParam)] == WINDOW_TYPE_COMBOBOX))
+            ret = DefWindowProcA(hwnd, msg, wParam, lParam);
+        else
+        {
+            ret = callback( HWND_16(hwnd), WM_CTLCOLOR, HDC_16((HDC)wParam),
+                            MAKELPARAM( HWND_16((HWND)lParam), msg - WM_CTLCOLORMSGBOX ), result, arg );
+            *result = HBRUSH_32((HBRUSH16)*result);
+        }
         break;
     case WM_MENUSELECT:
         if(HIWORD(wParam) & MF_POPUP)
