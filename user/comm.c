@@ -399,10 +399,11 @@ INT16 WINAPI OpenComm16(LPCSTR device,UINT16 cbInQueue,UINT16 cbOutQueue)
 			/* init priority characters */
 			COM[port].unget = FALSE;
 			/* allocate buffers */
-			COM[port].obuf_size = cbOutQueue;
+			/* Keep one sentinel slot even when tail is zero. */
+			COM[port].obuf_size = (unsigned)cbOutQueue + 1u;
 			COM[port].obuf_head = COM[port].obuf_tail = 0;
 
-			COM[port].outbuf = HeapAlloc( GetProcessHeap(), 0, cbOutQueue);
+			COM[port].outbuf = HeapAlloc( GetProcessHeap(), 0, COM[port].obuf_size);
 			if(!COM[port].outbuf || !SetupComm(handle, cbInQueue, cbOutQueue))
 			{
 				CloseHandle(COM[port].handle);
@@ -924,8 +925,11 @@ INT16 WINAPI WriteComm16(INT16 cid, LPSTR lpvBuf, INT16 cbWrite)
 		length = 0;
 		EnterCriticalSection(&ptr->writelock);
 		while (length < cbWrite) {
-			count = ((ptr->obuf_tail > ptr->obuf_head) ?
-						(ptr->obuf_tail-1) : ptr->obuf_size) - ptr->obuf_head;
+			/* Never let a full queue wrap its head onto the tail. */
+			unsigned limit = ptr->obuf_tail > ptr->obuf_head
+				? ptr->obuf_tail - 1u
+				: ptr->obuf_size - (ptr->obuf_tail == 0);
+			count = limit - ptr->obuf_head;
 			if (!count) break;
 			if ((cbWrite - length) < count)
 				count = cbWrite - length;
