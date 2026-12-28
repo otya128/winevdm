@@ -326,13 +326,14 @@ WORD WINAPI WinMain16(HINSTANCE16 inst, HINSTANCE16 prev, LPSTR cmdline, WORD sh
         WaitForSingleObject(handle, INFINITE);
         RestoreThunkLock(count);
         GetExitCodeProcess(handle, &exit_code);
+        CloseHandle(handle);
         ExitThread(exit_code);
     }
 
     char path[MAX_PATH];
     LPCSTR filename = path;
     LPCSTR name_beg, name_end, p, args = NULL;
-    if (cmdline == '"') /* has to be only one and only at beginning ! */
+    if (*cmdline == '"') /* has to be only one and only at beginning ! */
     {
         name_beg = cmdline + 1;
         p = strchr(cmdline + 1, '"');
