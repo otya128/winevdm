@@ -158,6 +158,67 @@ BOOL16 WINAPI WinGRecommendDIBFormat16(BITMAPINFO *bmpi)
     return TRUE;
 }
 
+struct reuse_entry
+{
+    struct list entry;
+    HANDLE      section;
+    DWORD       size;
+    HBITMAP     bmp;     /* bitmap currently backed by this section */
+    void       *bits;
+    DWORD       seq;     /* creation order of the last use */
+};
+static struct list reuse_list = LIST_INIT( reuse_list );
+static DWORD reuse_seq;
+
+#define REUSE_MAX_SIZE 0x10000   /* only small DIBs; the big back buffers stay normal */
+
+static BOOL reuse_entry_is_free( struct reuse_entry *e )
+{
+    DIBSECTION d;
+    if (!e->bmp) return TRUE;
+    return GetObjectW( e->bmp, sizeof(d), &d ) != sizeof(d) || d.dsBm.bmBits != e->bits;
+}
+
+static HBITMAP create_winG_dib( HDC hdc32, BITMAPINFO *bmpi, void **bits32 )
+{
+    struct reuse_entry *e, *best = NULL;
+    DWORD stride, size;
+    HBITMAP hbitmap;
+
+    stride = ((bmpi->bmiHeader.biWidth * bmpi->bmiHeader.biBitCount + 31) / 32) * 4;
+    size = stride * abs( bmpi->bmiHeader.biHeight );
+
+    if (!krnl386_get_config_int( "otvdm", "WinGReuseFreedBits", FALSE ) ||
+        bmpi->bmiHeader.biCompression != BI_RGB || !size || size > REUSE_MAX_SIZE)
+        return CreateDIBSection( hdc32, bmpi, DIB_RGB_COLORS, bits32, 0, 0 );
+
+    LIST_FOR_EACH_ENTRY( e, &reuse_list, struct reuse_entry, entry )
+        if (e->size == size && reuse_entry_is_free( e ) && (!best || e->seq < best->seq))
+            best = e;
+
+    if (!best)
+    {
+        best = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*best) );
+        if (!best) return CreateDIBSection( hdc32, bmpi, DIB_RGB_COLORS, bits32, 0, 0 );
+        best->size = size;
+        best->section = CreateFileMappingW( INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, size, NULL );
+        if (!best->section)
+        {
+            HeapFree( GetProcessHeap(), 0, best );
+            return CreateDIBSection( hdc32, bmpi, DIB_RGB_COLORS, bits32, 0, 0 );
+        }
+        list_add_tail( &reuse_list, &best->entry );
+    }
+
+    hbitmap = CreateDIBSection( hdc32, bmpi, DIB_RGB_COLORS, bits32, best->section, 0 );
+    if (!hbitmap)
+        return CreateDIBSection( hdc32, bmpi, DIB_RGB_COLORS, bits32, 0, 0 );   /* <-- new */
+    best->bmp = hbitmap;
+    best->bits = *bits32;
+    best->seq = ++reuse_seq;
+    return hbitmap;
+}
+
 /***********************************************************************
  *        WinGCreateBitmap    (WING.1003)
  *
@@ -186,7 +247,9 @@ HBITMAP16 WINAPI WinGCreateBitmap16(HDC16 hdc, BITMAPINFO *bmpi, SEGPTR *bits)
     TRACE("(%d,%p,%p): create %dx%dx%d bitmap\n", hdc, bmpi, bits,
           bmpi->bmiHeader.biWidth, bmpi->bmiHeader.biHeight, bmpi->bmiHeader.biPlanes);
 
-    hbitmap = CreateDIBSection( HDC_32(hdc), bmpi, DIB_RGB_COLORS, &bits32, 0, 0 );
+    //hbitmap = CreateDIBSection( HDC_32(hdc), bmpi, DIB_RGB_COLORS, &bits32, 0, 0 );
+	 hbitmap = create_winG_dib( HDC_32(hdc), bmpi, &bits32 );
+	
     if (hbitmap)
     {
         SEGPTR segptr = alloc_segptr_bits( hbitmap, bits32, (bmpi->bmiHeader.biHeight < 0) );
@@ -219,6 +282,21 @@ SEGPTR WINAPI WinGGetDIBPointer16(HBITMAP16 hWinGBitmap, BITMAPINFO* bmpi)
     return 0;
 }
 
+static void remember_color_table( UINT start, UINT num, const RGBQUAD *colors )
+{
+    static RGBQUAD *shared;
+    if (!shared)
+    {
+        WCHAR name[64];
+        HANDLE m;
+        wsprintfW( name, L"otvdm_wing_ctab_%lu", GetCurrentProcessId() );
+        m = CreateFileMappingW( INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 256 * sizeof(RGBQUAD), name );
+        if (m) shared = MapViewOfFile( m, FILE_MAP_ALL_ACCESS, 0, 0, 0 );
+    }
+    if (shared && start < 256)
+        memcpy( shared + start, colors, min( num, 256 - start ) * sizeof(RGBQUAD) );
+}
+
 /***********************************************************************
  *  WinGSetDIBColorTable   (WING.1006)
  *
@@ -236,6 +314,8 @@ SEGPTR WINAPI WinGGetDIBPointer16(HBITMAP16 hWinGBitmap, BITMAPINFO* bmpi)
 UINT16 WINAPI WinGSetDIBColorTable16(HDC16 hdc, UINT16 start, UINT16 num, RGBQUAD *colors)
 {
     TRACE("(%d,%d,%d,%p)\n", hdc, start, num, colors);
+	if (krnl386_get_config_int( "otvdm", "WinGPaletteFallback", FALSE ))
+        remember_color_table( start, num, colors );
     return SetDIBColorTable( HDC_32(hdc), start, num, colors );
 }
 
