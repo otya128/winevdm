@@ -158,17 +158,72 @@ struct oleobj_entry
     LPOLEOBJECT oleobj32;
     OLEOBJECT16 obj16;
     SEGPTR obj16_seg;
+    BOOL releasing;
+    BOOL released;
 };
 
 /*
- * Retain wrapper entries (matching olestream_list below) rather than freeing
- * them synchronously in OleRelease16/OleDelete16: release may complete
- * asynchronously, and callers such as FoxPro 2.6 restore obj16->lpvtbl after
- * the OLECLI call returns.
+ * Defer UnMapLS/HeapFree of released wrappers until a subsequent OLEOBJ16()
+ * or OleRevokeClientDoc16() call rather than freeing synchronously inside
+ * OleRelease16/OleDelete16: release may complete asynchronously, and callers
+ * such as FoxPro 2.6 restore obj16->lpvtbl immediately after the call returns.
  */
 static struct list oleobj_list = LIST_INIT(oleobj_list);
 static OLEOBJECTVTBL16 oleobj_vtbl16;
 static SEGPTR oleobj_vtbl16_seg;
+
+static struct oleobj_entry *find_oleobj_32(LPOLEOBJECT oleobj)
+{
+    struct oleobj_entry *cur;
+    LIST_FOR_EACH_ENTRY(cur, &oleobj_list, struct oleobj_entry, entry)
+    {
+        if (cur->oleobj32 == oleobj)
+            return cur;
+    }
+    return NULL;
+}
+
+static void free_released_oleobjs(void)
+{
+    struct oleobj_entry *cur, *next;
+    LIST_FOR_EACH_ENTRY_SAFE(cur, next, &oleobj_list, struct oleobj_entry, entry)
+    {
+        if (cur->released)
+        {
+            TRACE("freed %p (%04x:%04x)\n", cur->oleobj32,
+                  SELECTOROF(cur->obj16_seg), OFFSETOF(cur->obj16_seg));
+            list_remove(&cur->entry);
+            UnMapLS(cur->obj16_seg);
+            HeapFree(GetProcessHeap(), 0, cur);
+        }
+    }
+}
+
+static void mark_oleobj_release_status(LPOLEOBJECT oleobj, OLESTATUS status)
+{
+    struct oleobj_entry *cur = find_oleobj_32(oleobj);
+    if (!cur)
+        return;
+    if (status == OLE_OK)
+    {
+        cur->releasing = FALSE;
+        cur->released = TRUE;
+    }
+    else if (status == OLE_WAIT_FOR_RELEASE)
+    {
+        cur->releasing = TRUE;
+    }
+}
+
+static void finish_oleobj_release(LPOLEOBJECT oleobj)
+{
+    struct oleobj_entry *cur = find_oleobj_32(oleobj);
+    if (cur && cur->releasing)
+    {
+        cur->releasing = FALSE;
+        cur->released = TRUE;
+    }
+}
 
 static void init_oleobj_vtbl16(void)
 {
@@ -227,11 +282,10 @@ static SEGPTR OLEOBJ16(LPOLEOBJECT oleobj)
     struct oleobj_entry *cur;
     if (!oleobj)
         return 0;
-    LIST_FOR_EACH_ENTRY(cur, &oleobj_list, struct oleobj_entry, entry)
-    {
-        if (cur->oleobj32 == oleobj)
-            return cur->obj16_seg;
-    }
+    free_released_oleobjs();
+    cur = find_oleobj_32(oleobj);
+    if (cur)
+        return cur->obj16_seg;
     init_oleobj_vtbl16();
     cur = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*cur));
     if (!cur)
@@ -254,7 +308,7 @@ static LPOLEOBJECT OLEOBJ32(SEGPTR oleobj)
     LIST_FOR_EACH_ENTRY(cur, &oleobj_list, struct oleobj_entry, entry)
     {
         if (cur->obj16_seg == oleobj)
-            return cur->oleobj32;
+            return cur->released ? NULL : cur->oleobj32;
     }
     WARN("unknown OLEOBJECT16 %08x\n", oleobj);
     return NULL;
@@ -414,7 +468,10 @@ OLESTATUS WINAPI OleRenameClientDoc16(LHCLIENTDOC hDoc, LPCSTR newName)
  */
 OLESTATUS WINAPI OleRevokeClientDoc16(LHCLIENTDOC hServerDoc)
 {
-    return OleRevokeClientDoc(hServerDoc);
+    OLESTATUS result = OleRevokeClientDoc(hServerDoc);
+    if (result == OLE_OK)
+        free_released_oleobjs();
+    return result;
 }
 
 /******************************************************************************
@@ -506,6 +563,8 @@ int CALLBACK ole_client_Callback(LPOLECLIENT client, OLE_NOTIFICATION notif, LPO
     args[0] = LOWORD(obj16);
     TRACE("(%08x,%04x,%08x)\n", info->client16, notif, obj16);
     WOWCallback16Ex(((OLECLIENTVTBL16*)MapSL(((OLECLIENT16*)MapSL(info->client16))->lpvtbl))->CallBack, WCB16_PASCAL, sizeof(args), args, &ret);
+    if (notif == OLE_RELEASE)
+        finish_oleobj_release(oleobject);
     return ret;
 }
 LPOLECLIENT get_ole_client32(SEGPTR client)
@@ -705,6 +764,7 @@ OLESTATUS WINAPI OleDelete16(SEGPTR oleobj16)
 {
     LPOLEOBJECT oleobj = OLEOBJ32(oleobj16);
     OLESTATUS result = OleDelete(oleobj);
+    mark_oleobj_release_status(oleobj, result);
     return result;
 }
 
@@ -719,6 +779,7 @@ OLESTATUS WINAPI OleRelease16(SEGPTR oleobj16)
 {
     LPOLEOBJECT oleobj = OLEOBJ32(oleobj16);
     OLESTATUS result = OleRelease(oleobj);
+    mark_oleobj_release_status(oleobj, result);
     return result;
 }
 
