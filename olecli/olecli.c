@@ -150,16 +150,169 @@ struct ole_client_info *find_ole_client_16(SEGPTR client)
     return NULL;
 }
 
+#include "wine/list.h"
+
+struct oleobj_entry
+{
+    struct list entry;
+    LPOLEOBJECT oleobj32;
+    OLEOBJECT16 obj16;
+    SEGPTR obj16_seg;
+    BOOL releasing;
+    BOOL released;
+};
+
+/*
+ * Defer UnMapLS/HeapFree of released wrappers until a subsequent OLEOBJ16()
+ * or OleRevokeClientDoc16() call rather than freeing synchronously inside
+ * OleRelease16/OleDelete16: release may complete asynchronously, and callers
+ * such as FoxPro 2.6 restore obj16->lpvtbl immediately after the call returns.
+ */
+static struct list oleobj_list = LIST_INIT(oleobj_list);
+static OLEOBJECTVTBL16 oleobj_vtbl16;
+static SEGPTR oleobj_vtbl16_seg;
+
+static struct oleobj_entry *find_oleobj_32(LPOLEOBJECT oleobj)
+{
+    struct oleobj_entry *cur;
+    LIST_FOR_EACH_ENTRY(cur, &oleobj_list, struct oleobj_entry, entry)
+    {
+        if (cur->oleobj32 == oleobj)
+            return cur;
+    }
+    return NULL;
+}
+
+static void free_released_oleobjs(void)
+{
+    struct oleobj_entry *cur, *next;
+    LIST_FOR_EACH_ENTRY_SAFE(cur, next, &oleobj_list, struct oleobj_entry, entry)
+    {
+        if (cur->released)
+        {
+            TRACE("freed %p (%04x:%04x)\n", cur->oleobj32,
+                  SELECTOROF(cur->obj16_seg), OFFSETOF(cur->obj16_seg));
+            list_remove(&cur->entry);
+            UnMapLS(cur->obj16_seg);
+            HeapFree(GetProcessHeap(), 0, cur);
+        }
+    }
+}
+
+static void mark_oleobj_release_status(LPOLEOBJECT oleobj, OLESTATUS status)
+{
+    struct oleobj_entry *cur = find_oleobj_32(oleobj);
+    if (!cur)
+        return;
+    if (status == OLE_OK)
+    {
+        cur->releasing = FALSE;
+        cur->released = TRUE;
+    }
+    else if (status == OLE_WAIT_FOR_RELEASE)
+    {
+        cur->releasing = TRUE;
+    }
+}
+
+static void finish_oleobj_release(LPOLEOBJECT oleobj)
+{
+    struct oleobj_entry *cur = find_oleobj_32(oleobj);
+    if (cur && cur->releasing)
+    {
+        cur->releasing = FALSE;
+        cur->released = TRUE;
+    }
+}
+
+static void init_oleobj_vtbl16(void)
+{
+    HMODULE16 hmod;
+    if (oleobj_vtbl16_seg)
+        return;
+    hmod = GetModuleHandle16("OLECLI");
+    if (!hmod)
+    {
+        WARN("OLECLI module handle not found\n");
+        return;
+    }
+#define VTENT(field, name) oleobj_vtbl16.field = (SEGPTR)GetProcAddress16(hmod, name)
+    VTENT(QueryProtocol, "OLEQUERYPROTOCOL");
+    VTENT(Release, "OleRelease");
+    VTENT(GetData, "OleGetData");
+    VTENT(SetData, "OleSetData");
+    VTENT(SetTargetDevice, "OleSetTargetDevice");
+    VTENT(SetBounds, "OleSetBounds");
+    VTENT(EnumFormats, "OleEnumFormats");
+    VTENT(SetColorScheme, "OleSetColorScheme");
+    VTENT(Delete, "OleDelete");
+    VTENT(SetHostNames, "OleSetHostNames");
+    VTENT(SaveToStream, "OleSaveToStream");
+    VTENT(Clone, "OleClone");
+    VTENT(CopyFromLink, "OLECOPYFROMLINK");
+    VTENT(Equal, "OleEqual");
+    VTENT(CopyToClipBoard, "OleCopyToClipboard");
+    VTENT(Draw, "OleDraw");
+    VTENT(Activate, "OleActivate");
+    VTENT(Execute, "OLEEXECUTE");
+    VTENT(Close, "OleClose");
+    VTENT(Update, "OleUpdate");
+    VTENT(Reconnect, "OleReconnect");
+    VTENT(ObjectConvert, "OLEOBJECTCONVERT");
+    VTENT(GetLinkUpdateOptions, "OleGetLinkUpdateOptions");
+    VTENT(SetLinkUpdateOptions, "OleSetLinkUpdateOptions");
+    VTENT(Rename, "OleRename");
+    VTENT(QueryName, "OleQueryName");
+    VTENT(QueryType, "OleQueryType");
+    VTENT(QueryBounds, "OleQueryBounds");
+    VTENT(QuerySize, "OleQuerySize");
+    VTENT(QueryOpen, "OleQueryOpen");
+    VTENT(QueryOutOfDate, "OLEQUERYOUTOFDATE");
+    VTENT(QueryReleaseStatus, "OleQueryReleaseStatus");
+    VTENT(QueryReleaseError, "OleQueryReleaseError");
+    VTENT(QueryReleaseMethod, "OleQueryReleaseMethod");
+    VTENT(RequestData, "OLEREQUESTDATA");
+    /* Show, DoVerb, and ObjectLong have no OLECLI.DLL exports and stay NULL. */
+#undef VTENT
+    oleobj_vtbl16_seg = MapLS(&oleobj_vtbl16);
+}
+
 static SEGPTR OLEOBJ16(LPOLEOBJECT oleobj)
 {
-    return (SEGPTR)oleobj;
+    struct oleobj_entry *cur;
+    if (!oleobj)
+        return 0;
+    free_released_oleobjs();
+    cur = find_oleobj_32(oleobj);
+    if (cur)
+        return cur->obj16_seg;
+    init_oleobj_vtbl16();
+    cur = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*cur));
+    if (!cur)
+        return 0;
+    cur->oleobj32 = oleobj;
+    cur->obj16.lpvtbl = oleobj_vtbl16_seg;
+    cur->obj16_seg = MapLS(&cur->obj16);
+    list_add_tail(&oleobj_list, &cur->entry);
+    TRACE("wrapped %p -> %04x:%04x (vtbl %04x:%04x)\n",
+          oleobj, SELECTOROF(cur->obj16_seg), OFFSETOF(cur->obj16_seg),
+          SELECTOROF(oleobj_vtbl16_seg), OFFSETOF(oleobj_vtbl16_seg));
+    return cur->obj16_seg;
 }
 
 static LPOLEOBJECT OLEOBJ32(SEGPTR oleobj)
 {
-    return (LPOLEOBJECT)oleobj;
+    struct oleobj_entry *cur;
+    if (!oleobj)
+        return NULL;
+    LIST_FOR_EACH_ENTRY(cur, &oleobj_list, struct oleobj_entry, entry)
+    {
+        if (cur->obj16_seg == oleobj)
+            return cur->released ? NULL : cur->oleobj32;
+    }
+    WARN("unknown OLEOBJECT16 %08x\n", oleobj);
+    return NULL;
 }
-#include "wine/list.h"
 
 typedef struct _OLESTREAM16 *LPOLESTREAM16;
 typedef struct _OLESTREAMVTBL16
@@ -315,7 +468,10 @@ OLESTATUS WINAPI OleRenameClientDoc16(LHCLIENTDOC hDoc, LPCSTR newName)
  */
 OLESTATUS WINAPI OleRevokeClientDoc16(LHCLIENTDOC hServerDoc)
 {
-    return OleRevokeClientDoc(hServerDoc);
+    OLESTATUS result = OleRevokeClientDoc(hServerDoc);
+    if (result == OLE_OK)
+        free_released_oleobjs();
+    return result;
 }
 
 /******************************************************************************
@@ -407,6 +563,8 @@ int CALLBACK ole_client_Callback(LPOLECLIENT client, OLE_NOTIFICATION notif, LPO
     args[0] = LOWORD(obj16);
     TRACE("(%08x,%04x,%08x)\n", info->client16, notif, obj16);
     WOWCallback16Ex(((OLECLIENTVTBL16*)MapSL(((OLECLIENT16*)MapSL(info->client16))->lpvtbl))->CallBack, WCB16_PASCAL, sizeof(args), args, &ret);
+    if (notif == OLE_RELEASE)
+        finish_oleobj_release(oleobject);
     return ret;
 }
 LPOLECLIENT get_ole_client32(SEGPTR client)
@@ -606,6 +764,7 @@ OLESTATUS WINAPI OleDelete16(SEGPTR oleobj16)
 {
     LPOLEOBJECT oleobj = OLEOBJ32(oleobj16);
     OLESTATUS result = OleDelete(oleobj);
+    mark_oleobj_release_status(oleobj, result);
     return result;
 }
 
@@ -620,6 +779,7 @@ OLESTATUS WINAPI OleRelease16(SEGPTR oleobj16)
 {
     LPOLEOBJECT oleobj = OLEOBJ32(oleobj16);
     OLESTATUS result = OleRelease(oleobj);
+    mark_oleobj_release_status(oleobj, result);
     return result;
 }
 
@@ -786,11 +946,13 @@ OLESTATUS WINAPI OleCopyToClipboard16(SEGPTR oleobj16)
     return result;
 }
 
-OLESTATUS WINAPI OleClone16(SEGPTR oleobj16, SEGPTR client, LHCLIENTDOC doc, LPCSTR name, LPOLEOBJECT *lplpobj)
+OLESTATUS WINAPI OleClone16(SEGPTR oleobj16, SEGPTR client, LHCLIENTDOC doc, LPCSTR name, SEGPTR *lplpobj)
 {
     LPOLEOBJECT oleobj = OLEOBJ32(oleobj16);
     LPOLECLIENT client32 = get_ole_client32(client);
-    OLESTATUS result = OleClone(oleobj, client32, doc, name, lplpobj);
+    LPOLEOBJECT obj32 = NULL;
+    OLESTATUS result = OleClone(oleobj, client32, doc, name, &obj32);
+    *lplpobj = OLEOBJ16(obj32);
     return result;
 }
 OLESTATUS WINAPI OleSaveToStream16(SEGPTR oleobj16, SEGPTR lpStream)
