@@ -582,6 +582,18 @@ OLESTATUS WINAPI OleCreateFromFile16(LPCSTR protocol, SEGPTR client, LPCSTR lpsz
     return result;
 }
 
+OLESTATUS WINAPI OleCreateLinkFromFile16(LPCSTR protocol, SEGPTR client, LPCSTR lpszClass, LPCSTR file, LPCSTR item, LHCLIENTDOC clientdoc, LPCSTR objname, SEGPTR *lplpObject, OLEOPT_RENDER render, OLECLIPFORMAT fmt)
+{
+    LPOLECLIENT client32 = get_ole_client32(client);
+    LPOLEOBJECT obj32 = 0;
+    DWORD count;
+    ReleaseThunkLock(&count);
+    OLESTATUS result = OleCreateLinkFromFile(protocol, client32, lpszClass, file, item, clientdoc, objname, &obj32, render, fmt);
+    RestoreThunkLock(count);
+    *lplpObject = OLEOBJ16(obj32);
+    return result;
+}
+
 OLESTATUS WINAPI OleQueryReleaseStatus16(SEGPTR oleobj16)
 {
     LPOLEOBJECT oleobj = OLEOBJ32(oleobj16);
