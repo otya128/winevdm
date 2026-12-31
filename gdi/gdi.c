@@ -3918,13 +3918,44 @@ BOOL16 WINAPI ResizePalette16( HPALETTE16 hpalette, UINT16 cEntries )
     return ResizePalette( HPALETTE_32(hpalette), cEntries );
 }
 
+static UINT nearest_in_wing_table( COLORREF color )
+{
+    WCHAR name[64];
+    HANDLE m;
+    const RGBQUAD *t;
+    UINT i, best = CLR_INVALID, bestd = ~0u;
+    int r = GetRValue( color ), g = GetGValue( color ), b = GetBValue( color );
+
+    wsprintfW( name, L"otvdm_wing_ctab_%lu", GetCurrentProcessId() );
+    m = OpenFileMappingW( FILE_MAP_READ, FALSE, name );
+    if (!m) return CLR_INVALID;
+    t = MapViewOfFile( m, FILE_MAP_READ, 0, 0, 256 * sizeof(RGBQUAD) );
+    if (t)
+    {
+        for (i = 0; i < 256; i++)
+        {
+            int dr = r - t[i].rgbRed, dg = g - t[i].rgbGreen, db = b - t[i].rgbBlue;
+            UINT d = dr * dr + dg * dg + db * db;
+            if (d < bestd) { bestd = d; best = i; }
+        }
+        UnmapViewOfFile( t );
+    }
+    CloseHandle( m );
+    return best;
+}
 
 /***********************************************************************
  *           GetNearestPaletteIndex   (GDI.370)
  */
 UINT16 WINAPI GetNearestPaletteIndex16( HPALETTE16 hpalette, COLORREF color )
 {
-    return GetNearestPaletteIndex( HPALETTE_32(hpalette), check_colorref(color) );
+    COLORREF c = check_colorref( color );
+    if (!hpalette && krnl386_get_config_int( "otvdm", "WinGPaletteFallback", FALSE))
+    {
+        UINT idx = nearest_in_wing_table( c );
+        if (idx != CLR_INVALID) return idx;
+    }
+    return GetNearestPaletteIndex( HPALETTE_32(hpalette), c );
 }
 
 
