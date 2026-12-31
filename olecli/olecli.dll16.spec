@@ -35,7 +35,7 @@
 36 pascal -ret16 OleQueryReleaseError(long) OleQueryReleaseError16
 37 pascal -ret16 OleQueryReleaseMethod(long) OleQueryReleaseMethod16
 38 pascal -ret16 OleCreateFromFile(str segptr str str long str ptr word word) OleCreateFromFile16
-39 stub OLECREATELINKFROMFILE
+39 pascal -ret16 OleCreateLinkFromFile(str segptr str str str long str ptr word word) OleCreateLinkFromFile16
 40 pascal -ret16 OleRelease(segptr) OleRelease16
 41 pascal -ret16 OleRegisterClientDoc(ptr ptr long ptr) OleRegisterClientDoc16
 42 pascal -ret16 OleRevokeClientDoc(long) OleRevokeClientDoc16
