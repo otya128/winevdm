@@ -697,6 +697,10 @@ static HMODULE16 build_module( const void *mapping, SIZE_T mapping_size, LPCSTR 
     /* check programs for default minimal stack size */
     if (!(pModule->ne_flags & NE_FFLAGS_LIBMODULE) && (pModule->ne_stack < 0x1400))
         pModule->ne_stack = 0x1400;
+    /* Quest fix: heap and stack share DGROUP free space on Windows;
+       otvdm lays heap after the full stack reservation, wasting it. */
+    if (!(pModule->ne_flags & NE_FFLAGS_LIBMODULE) && (pModule->ne_stack > 0x2000))
+        pModule->ne_stack = 0x2000;
 
     pModule->self         = hModule;
     pModule->mapping      = mapping;
